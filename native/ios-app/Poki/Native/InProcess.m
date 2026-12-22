@@ -261,9 +261,79 @@ CGRect PKPeerPane(CGRect screen, CGRect window) {
 
 static BOOL PKIsDuo(void);
 
+// On iPadOS a window is not necessarily a pane. Keep the Duo's edge-to-edge
+// geometry separate; a floating window can be anywhere on the display.
+static BOOL PKIsIPad(void) {
+#if TARGET_OS_SIMULATOR
+    const char *model = getenv("SIMULATOR_MODEL_IDENTIFIER");
+    if (model) return strncmp(model, "iPad", 4) == 0;
+#endif
+    return UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad;
+}
+
+static BOOL PKValidWindowFrame(CGRect frame, CGRect screen) {
+    return !CGRectIsEmpty(frame) && !CGRectIsInfinite(frame) &&
+        isfinite(frame.origin.x) && isfinite(frame.origin.y) &&
+        isfinite(frame.size.width) && isfinite(frame.size.height) &&
+        !CGRectIsEmpty(CGRectIntersection(frame, screen));
+}
+
+static BOOL PKWindowHasFocus(id node, NSInteger depth) {
+    if (!node || depth < 0) return NO;
+    if (([node respondsToSelector:@selector(hasKeyboardFocus)] && [node hasKeyboardFocus]) ||
+        ([node respondsToSelector:@selector(hasFocus)] && [node hasFocus])) return YES;
+    for (id child in [node children]) if (PKWindowHasFocus(child, depth - 1)) return YES;
+    return NO;
+}
+
+static BOOL PKIPadFocusedField(id node, NSInteger depth) {
+    if (!node || depth < 0) return NO;
+    NSString *type = PKTypeName([node elementType]);
+    if (([type hasSuffix:@"Field"] || [type isEqualToString:@"TextView"]) &&
+        [node respondsToSelector:@selector(hasKeyboardFocus)] && [node hasKeyboardFocus]) return YES;
+    for (id child in [node children]) if (PKIPadFocusedField(child, depth - 1)) return YES;
+    return NO;
+}
+
+/// Only one actual window, or a uniquely focused window. Never substitute an
+/// application root covering the whole screen for an ambiguous window list.
+static id PKIPadWindowNode(id root, CGRect screen, NSValue *expected) {
+    if (!root) return nil;
+    NSMutableArray *windows = [NSMutableArray array];
+    BOOL hasWindow = NO;
+    for (id child in [root children]) {
+        if ([child elementType] != 4) continue; // XCUIElementTypeWindow
+        hasWindow = YES;
+        CGRect frame = [child frame];
+        if (PKValidWindowFrame(frame, screen) && (!expected || CGRectEqualToRect(frame, expected.CGRectValue)))
+            [windows addObject:child];
+    }
+    if (windows.count == 1) return windows.firstObject;
+    if (windows.count > 1 && CGRectEqualToRect([root frame], [windows.firstObject frame])) {
+        BOOL duplicates = YES;
+        for (id candidate in windows) if (!CGRectEqualToRect([candidate frame], [root frame])) { duplicates = NO; break; }
+        // On iPad a scene commonly exports two Window nodes with its identical
+        // local bounds (content and system hosting). Preserve the common root.
+        if (duplicates) return root;
+    }
+    if (!hasWindow && PKValidWindowFrame([root frame], screen) &&
+        (!expected || CGRectEqualToRect([root frame], expected.CGRectValue))) return root;
+    id focused = nil;
+    for (id window in windows) {
+        if (!PKWindowHasFocus(window, 8)) continue;
+        if (focused) return nil;
+        focused = window;
+    }
+    return focused;
+}
+
 /// Prefer the app's actual visible window. The application root can report the full display.
 static CGRect PKTargetFrame(id root, CGRect screen) {
     if (!root) return CGRectNull;
+    if (PKIsIPad()) {
+        id window = PKIPadWindowNode(root, screen, nil);
+        return window ? [window frame] : CGRectNull;
+    }
     CGRect frame = [root frame];
     if (!CGRectIsNull(PKPeerPane(screen, frame))) return frame;
     for (id child in [root children]) {
@@ -276,6 +346,162 @@ static CGRect PKTargetFrame(id root, CGRect screen) {
             frame = candidate;
     }
     return frame;
+}
+
+// The target window must actually be on the composited display. A successful
+// AX snapshot alone can describe an obscured or background app.
+static id PKIPadHitElement(id ax, PKDisplayGeometry geometry, CGPoint upright) {
+    CGPoint fixed = CGPointApplyAffineTransform(upright, geometry.toFixed);
+    SEL scoped = NSSelectorFromString(@"hitTestElement:withPoint:error:");
+    if ([ax respondsToSelector:scoped] && [ax respondsToSelector:@selector(systemApplication)] &&
+        PKMatches([ax methodSignatureForSelector:scoped], "@", @[@"@", @"{CGPoint=dd}", @"^@"])) {
+        id hit = PKBounded(0, 0.3, NULL, ^id {
+            NSError *error = nil;
+            id system = [ax systemApplication];
+            return system ? ((id(*)(id,SEL,id,CGPoint,NSError**))objc_msgSend)(ax, scoped, system, fixed, &error) : nil;
+        });
+        int pid = PKAXPid(hit);
+        if (pid > 0) return hit;
+        // XCAXClient_iOS's unscoped hit test is macOS-only. Do not call it
+        // when the actual iOS scoped interface gave no answer.
+        return nil;
+    }
+    for (NSString *name in @[@"accessibilityElementForElementAtPoint:error:", @"elementAtPoint:error:"]) {
+        SEL selector = NSSelectorFromString(name);
+        if (![ax respondsToSelector:selector]) continue;
+        id hit = PKBounded(0, 0.3, NULL, ^id {
+            NSError *error = nil;
+            return ((PKElementAtPoint)objc_msgSend)(ax, selector, fixed, &error);
+        });
+        int pid = PKAXPid(hit);
+        if (pid > 0) return hit;
+    }
+    return nil;
+}
+
+static int PKIPadHitPID(id ax, PKDisplayGeometry geometry, CGPoint upright) {
+    return PKAXPid(PKIPadHitElement(ax, geometry, upright));
+}
+
+static NSUInteger PKIPadWindowSignature(id root) {
+    NSMutableArray *nodes=[NSMutableArray arrayWithObject:root];
+    NSMutableArray *fields=[NSMutableArray array];
+    for (NSUInteger i=0; i<nodes.count && i<120; i++) {
+        id node=nodes[i];
+        [fields addObject:@([node elementType])];
+        if ([node respondsToSelector:@selector(identifier)]) [fields addObject:[[node identifier] isKindOfClass:NSString.class] ? [node identifier] : @""];
+        if ([node respondsToSelector:@selector(label)] && ![PKTypeName([node elementType]) isEqualToString:@"SecureTextField"])
+            [fields addObject:[[node label] isKindOfClass:NSString.class] ? [node label] : @""];
+        NSArray *children=[node children];
+        if (children.count && nodes.count<120) [nodes addObjectsFromArray:[children subarrayWithRange:NSMakeRange(0,MIN(children.count,120-nodes.count))]];
+    }
+    // In-process only: never returned to the model or written in logs.
+    NSUInteger signature = 1469598103934665603ULL;
+    for (id field in fields) signature = (signature ^ [field hash]) * 1099511628211ULL;
+    return signature;
+}
+
+static BOOL PKIPadSameWindow(NSDictionary *a, NSDictionary *b) {
+    return a && b && [a[@"pid"] isEqual:b[@"pid"]] &&
+        [a[@"bundleId"] isEqual:b[@"bundleId"]] &&
+        [a[@"ipadWindow"] isEqual:b[@"ipadWindow"]] &&
+        [a[@"ipadLocalFrame"] isEqual:b[@"ipadLocalFrame"]] &&
+        [a[@"ipadWindowIdentifier"] isEqual:b[@"ipadWindowIdentifier"]] &&
+        [a[@"ipadWindowSignature"] isEqual:b[@"ipadWindowSignature"]];
+}
+
+// Resolve window-local AX bounds into display points using the system-scoped
+// accessibility hit test. A local origin (0,0) is not evidence of placement.
+// Recover all four edges and check measured size against the AX scene size.
+static CGFloat PKIPadEdge(id ax, PKDisplayGeometry geometry, int pid, CGPoint seed,
+                          CGFloat outside, BOOL horizontal, double deadline) {
+    CGFloat inside = horizontal ? seed.x : seed.y;
+    for (NSInteger i=0; i<12 && fabs(inside-outside)>0.5; i++) {
+        if (NSProcessInfo.processInfo.systemUptime > deadline) return NAN;
+        CGFloat middle = (inside+outside)/2;
+        CGPoint point = horizontal ? CGPointMake(middle,seed.y) : CGPointMake(seed.x,middle);
+        if (PKIPadHitPID(ax,geometry,point)==pid) inside=middle; else outside=middle;
+    }
+    return inside;
+}
+
+static CGRect PKIPadResolveFrame(id ax, PKDisplayGeometry geometry, int pid, CGRect local) {
+    CGRect bounds=geometry.bounds;
+    if (!PKValidWindowFrame(local,bounds)) return CGRectNull;
+    if (CGRectEqualToRect(local,bounds) || local.origin.x != 0 || local.origin.y != 0) {
+        CGRect visible=CGRectIntersection(local,bounds);
+        return PKIPadHitPID(ax,geometry,CGPointMake(CGRectGetMidX(visible),CGRectGetMidY(visible)))==pid ? local : CGRectNull;
+    }
+    double deadline=NSProcessInfo.processInfo.systemUptime+2.5;
+    NSMutableArray<NSValue *> *seeds=[NSMutableArray arrayWithObjects:
+        [NSValue valueWithCGPoint:CGPointMake(CGRectGetMidX(local),CGRectGetMidY(local))],
+        [NSValue valueWithCGPoint:CGPointMake(CGRectGetMidX(bounds),CGRectGetMidY(bounds))],nil];
+    CGFloat dx=MAX(32,local.size.width/3), dy=MAX(32,local.size.height/3);
+    for (CGFloat y=CGRectGetMinY(bounds)+dy/2; y<CGRectGetMaxY(bounds); y+=dy)
+        for (CGFloat x=CGRectGetMinX(bounds)+dx/2; x<CGRectGetMaxX(bounds); x+=dx)
+            [seeds addObject:[NSValue valueWithCGPoint:CGPointMake(x,y)]];
+    for (NSValue *value in seeds) {
+        if (NSProcessInfo.processInfo.systemUptime>deadline) break;
+        CGPoint seed=value.CGPointValue;
+        if (PKIPadHitPID(ax,geometry,seed)!=pid) continue;
+        CGFloat l=PKIPadEdge(ax,geometry,pid,seed,CGRectGetMinX(bounds),YES,deadline),
+                r=PKIPadEdge(ax,geometry,pid,seed,CGRectGetMaxX(bounds),YES,deadline);
+        if (!isfinite(l)||!isfinite(r)||fabs((r-l)-local.size.width)>8) continue;
+        seed.x=(l+r)*0.5;
+        CGFloat t=PKIPadEdge(ax,geometry,pid,seed,CGRectGetMinY(bounds),NO,deadline),
+                b=PKIPadEdge(ax,geometry,pid,seed,CGRectGetMaxY(bounds),NO,deadline);
+        if (!isfinite(t)||!isfinite(b)) continue;
+        CGFloat missingHeight=local.size.height-(b-t);
+        BOOL fullHeight=fabs(missingHeight)<=8;
+        // The iPadOS floating scene has a system-owned title-bar strip. On
+        // the tested 27.2 iPad this is 32 pt: AX scene size includes it, but
+        // the app PID stops below it. Recover from the bottom edge only for
+        // this observed narrow strip; other extent mismatches fail closed.
+        BOOL systemTitleBar=fabs(missingHeight-32)<=4;
+        if (!fullHeight && !systemTitleBar) continue;
+        CGFloat originY=systemTitleBar ? b-local.size.height : (t+b-local.size.height)/2;
+        CGRect recovered=CGRectMake(round((l+r-local.size.width)/2),
+                                    round(originY),local.size.width,local.size.height);
+        if (CGRectContainsRect(bounds,recovered)) return recovered;
+    }
+    return CGRectNull;
+}
+
+static NSDictionary *PKIPadWindowInfo(id ax, id app, PKDisplayGeometry geometry) {
+    id root = PKRequestSnapshotWithin(1, ax, app, 8, 120, NULL);
+    id window = PKIPadWindowNode(root, geometry.bounds, nil);
+    if (!window) return nil;
+    CGRect local = [window frame];
+    int pid = PKAXPid(app);
+    CGRect frame = PKIPadResolveFrame(ax,geometry,pid,local);
+    if (CGRectIsNull(frame)) return nil;
+    NSString *identifier = [window respondsToSelector:@selector(identifier)] ? [window identifier] : nil;
+    return @{@"ipadWindow": [NSValue valueWithCGRect:frame], @"ipadLocalFrame": [NSValue valueWithCGRect:local],
+             @"ipadWindowIdentifier": identifier ?: @"", @"ipadWindowSignature": @(PKIPadWindowSignature(window))};
+}
+
+// Verify other active windows that intersect the target in the composited
+// picture. AX gives geometry, not a backing-store capture or guaranteed z-order.
+// A foreign hit in an intersection proves that the target is obscured there.
+static BOOL PKIPadCheckOverlaps(id ax, NSDictionary *target, PKDisplayGeometry geometry) {
+    CGRect visible = CGRectIntersection([target[@"ipadWindow"] CGRectValue], geometry.bounds);
+    if (CGRectIsEmpty(visible)) return NO;
+    if (CGRectEqualToRect(visible, geometry.bounds)) return YES;
+    int pid = [target[@"pid"] intValue];
+    for (id app in PKActiveApplications(ax)) {
+        int other = PKAXPid(app);
+        if (other <= 0 || other == pid) continue;
+        id root = PKRequestSnapshotWithin(0.4, ax, app, 1, 16, NULL);
+        if (!root) continue; // Some system overlays do not expose a window.
+        for (id window in [root children]) {
+            if ([window elementType] != 4 || !PKValidWindowFrame([window frame], geometry.bounds)) continue;
+            CGRect overlap = CGRectIntersection(visible, [window frame]);
+            if (CGRectIsEmpty(overlap)) continue;
+            CGPoint point = CGPointMake(CGRectGetMidX(overlap), CGRectGetMidY(overlap));
+            if (PKIPadHitPID(ax, geometry, point) == other) return NO;
+        }
+    }
+    return YES;
 }
 
 static CGRect PKOppositePane(PKDisplayGeometry geometry) {
@@ -478,12 +704,26 @@ static id PKForegroundElementTimed(id ax, PKDisplayGeometry geometry, CGRect *pa
     for (id element in candidates) if (PKAXPid(element) == getpid()) own = element;
     NSMutableArray *others = [candidates mutableCopy];
     if (own) [others removeObject:own];
+    if (PKIsIPad() && others.count > 1) {
+        id focused = nil;
+        BOOL ambiguous = NO;
+        for (id candidate in others) {
+            id snapshot = PKRequestSnapshotWithin(0.45, ax, candidate, 8, 120, NULL);
+            id window = PKIPadWindowNode(snapshot, geometry.bounds, nil);
+            if (!PKWindowHasFocus(window, 8)) continue;
+            if (focused) { ambiguous = YES; break; }
+            focused = candidate;
+        }
+        if (focused && !ambiguous) return focused;
+    }
     SEL hitTest = NSSelectorFromString(@"accessibilityElementForElementAtPoint:error:");
     int hitPID = 0;
     if (!CGRectIsEmpty(screen) && [ax respondsToSelector:hitTest]) {
         id hit = PKBounded(0, 3, NULL, ^id {
             NSError *error;
-            return ((PKElementAtPoint)objc_msgSend)(ax, hitTest, CGPointMake(CGRectGetMidX(screen), CGRectGetMidY(screen)), &error);
+            CGPoint centre = CGPointMake(CGRectGetMidX(screen), CGRectGetMidY(screen));
+            if (PKIsIPad()) centre = CGPointApplyAffineTransform(CGPointMake(CGRectGetMidX(geometry.bounds), CGRectGetMidY(geometry.bounds)), geometry.toFixed);
+            return ((PKElementAtPoint)objc_msgSend)(ax, hitTest, centre, &error);
         });
         hitPID = PKAXPid(hit);
     }
@@ -495,6 +735,9 @@ static id PKForegroundElementTimed(id ax, PKDisplayGeometry geometry, CGRect *pa
             && frame.size.width >= screen.size.width - 8 && frame.size.height >= screen.size.height - 8;
         if (fullScreen || !others.count) return own;
     }
+    // A centre hit may be a different floating window, and enumeration order
+    // is not z-order. On iPad refuse an ambiguous choice instead of guessing.
+    if (PKIsIPad() && others.count > 1) return nil;
     if (others.count) return others.firstObject;
     return candidates.firstObject;
 }
@@ -1184,6 +1427,8 @@ static NSInteger PKWorkspaceAppearanceOrder(NSArray<NSData *> *current, NSArray<
     BOOL _viewportNoted;
     uint64_t _viewportInputs;
     PKControlRead *_controlRead;
+    NSString *_ipadPreferredBundle;
+    NSDictionary *_ipadReadInfo;
     BOOL _targetCapturing;
     NSInteger _targetOrientation;
     uint64_t _targetRevision, _targetGeneration, _targetCaptureRequest;
@@ -1716,7 +1961,22 @@ static BOOL PKSameWorkspace(PKWorkspace *a, PKWorkspace *b) {
     }
 }
 
+- (void)resetIPadWindowTarget {
+    if (!PKIsIPad()) return;
+    @synchronized (self) {
+        _ipadPreferredBundle = nil;
+        _ipadReadInfo = nil;
+        _capturedGeometry.bounds = CGRectNull;
+        _controlRead = nil;
+        _viewportNoted = NO;
+        _viewport = CGRectNull;
+        _lastFront = nil;
+        _inputs++;
+    }
+}
+
 - (NSDictionary<NSString *, id> *)close {
+    [self resetIPadWindowTarget];
     NSTimeInterval started = NSProcessInfo.processInfo.systemUptime;
     uint64_t generation = _sessions.generation;
     BOOL closed = [_sessions close];
@@ -1897,6 +2157,25 @@ static BOOL PKSameWorkspace(PKWorkspace *a, PKWorkspace *b) {
     if (companionTask != self.duoCompanionTask ||
         (!lockDisplay && geometry.routesDisplay && !PKSameDisplay(geometry, self.displayGeometry)))
         return [PKOutcome delivery:PKDeliveryNotSent code:@"split_view_changed" detail:@"the display changed before dispatch"];
+    if (PKIsIPad() && !check) {
+        NSDictionary *previous;
+        @synchronized (self) { previous = _ipadReadInfo; }
+        NSDictionary *current = nil;
+        id ax = nil;
+        if (!previous || ![self front:&current ax:&ax code:NULL] || !PKIPadSameWindow(previous, current))
+            return [PKOutcome delivery:PKDeliveryNotSent code:@"ipad_window_changed" detail:@"look again before tapping"];
+        CGRect visible = CGRectIntersection([current[@"ipadWindow"] CGRectValue], geometry.bounds);
+        if (!CGRectEqualToRect(visible, geometry.bounds)) {
+            for (NSArray<PKTouchPoint *> *finger in fingers) {
+                // Check each point: in a composited desktop another app can cover part of this window.
+                for (PKTouchPoint *point in finger) {
+                    if (!CGRectContainsPoint(visible, point.point) ||
+                        PKIPadHitPID(ax, geometry, point.point) != [current[@"pid"] intValue])
+                        return [PKOutcome delivery:PKDeliveryNotSent code:@"ipad_window_occluded" detail:@"the point is outside the visible target window"];
+                }
+            }
+        }
+    }
     SRActionContext *context = [self contextFor:session generation:generation];
     NSError *error;
     if (check && !check()) return [PKOutcome delivery:PKDeliveryNotSent code:@"lock_input_stopped" detail:nil];
@@ -1930,6 +2209,23 @@ static BOOL PKSameWorkspace(PKWorkspace *a, PKWorkspace *b) {
         if (![self selectedPaneHasKeyboardFocus]) {
             return [PKOutcome delivery:PKDeliveryNotSent code:@"split_view_focus_unconfirmed"
                                    detail:@"focus a text field in the selected pane before typing"];
+        }
+    }
+    if (PKIsIPad()) {
+        NSDictionary *previous;
+        @synchronized (self) { previous = _ipadReadInfo; }
+        NSDictionary *current = nil;
+        id ax = nil;
+        id app = [self front:&current ax:&ax code:NULL];
+        if (!previous || !app || !PKIPadSameWindow(previous, current))
+            return [PKOutcome delivery:PKDeliveryNotSent code:@"ipad_window_changed" detail:@"look again before typing"];
+        CGRect frame = [current[@"ipadWindow"] CGRectValue];
+        PKDisplayGeometry geometry = self.displayGeometry;
+        if (!CGRectEqualToRect(CGRectIntersection(frame, geometry.bounds), geometry.bounds)) {
+            id root = PKRequestSnapshotWithin(1, ax, app, 24, 600, NULL);
+            id window = PKIPadWindowNode(root, geometry.bounds, current[@"ipadLocalFrame"]);
+            if (!window || !PKIPadFocusedField(window, 24))
+                return [PKOutcome delivery:PKDeliveryNotSent code:@"ipad_window_focus_unconfirmed" detail:@"focus a field in the target window before typing"];
         }
     }
     [self forgetFront];
@@ -2058,6 +2354,19 @@ static BOOL PKSameWorkspace(PKWorkspace *a, PKWorkspace *b) {
             geometry = self.displayGeometry;
         }
 #endif
+        NSDictionary *ipadBefore = nil;
+        if (PKIsIPad()) {
+            // A held picture cannot establish that a movable target is still the same window.
+            id ipadAX = nil;
+            if (!refreshViewport || ![self front:&ipadBefore ax:&ipadAX code:code] || !ipadBefore[@"ipadWindow"]) {
+                if (code) *code = @"ipad_window_unconfirmed";
+                return nil;
+            }
+            if (!PKIPadCheckOverlaps(ipadAX, ipadBefore, geometry)) {
+                if (code) *code = @"ipad_window_occluded";
+                return nil;
+            }
+        }
         NSDictionary *workspaceFront = nil;
         if (selected && refreshViewport && ![self sharedFront:&workspaceFront ax:NULL code:code]) return nil;
         NSValue *heldPane = nil;
@@ -2127,7 +2436,19 @@ static BOOL PKSameWorkspace(PKWorkspace *a, PKWorkspace *b) {
                 return nil;
             }
             CGRect viewport = geometry.peer;
-            if (heldPane) {
+            NSDictionary *ipadAfter = nil;
+            if (ipadBefore) {
+                id ipadAX = nil;
+                if (![self front:&ipadAfter ax:&ipadAX code:NULL] || !PKIPadSameWindow(ipadBefore, ipadAfter)) {
+                    if (code) *code = @"ipad_window_changed_during_screenshot";
+                    return nil;
+                }
+                if (!PKIPadCheckOverlaps(ipadAX, ipadAfter, geometry)) {
+                    if (code) *code = @"ipad_window_occluded";
+                    return nil;
+                }
+                viewport = [self noteViewport:[ipadAfter[@"ipadWindow"] CGRectValue] confirmedPane:nil geometry:geometry];
+            } else if (heldPane) {
                 viewport = [self noteViewport:CGRectNull confirmedPane:heldPane geometry:geometry];
             } else if (selected) {
                 if (!workspaceFront[@"pane"]) { if (code) *code = @"target_pane_unconfirmed"; return nil; }
@@ -2187,6 +2508,7 @@ static BOOL PKSameWorkspace(PKWorkspace *a, PKWorkspace *b) {
                     }
                     _capturedGeometry = geometry;
                     _capturedViewport = viewport;
+                    if (ipadAfter) _ipadReadInfo = ipadAfter;
                 }
             } else if (geometry.routesDisplay && [screen respondsToSelector:@selector(displayID)]) {
                 if (request) {
@@ -2500,7 +2822,7 @@ static const int PKFrontKey = -1;
     BOOL pokiVisible = companionTask && self.isPokiSceneVisible;
     // Pane-local accessibility needs the workspace's physical placement as well as the app.
     // On rotation recovery, hit tests, two snapshots and visual matching can exceed 2 s.
-    if (timeout == 0) timeout = selected || (companionTask && !pokiVisible) ? PKWorkspaceFrontSeconds : PKFrontSeconds;
+    if (timeout == 0) timeout = selected || PKIsIPad() || (companionTask && !pokiVisible) ? PKWorkspaceFrontSeconds : PKFrontSeconds;
     NSDictionary *found = PKBounded(PKFrontKey, timeout, &given, ^id {
         PKInProcess *owner = weakSelf;
         if (!owner) return @{};
@@ -2542,7 +2864,19 @@ static const int PKFrontKey = -1;
             ownPane = companion.selectRight ? @"left" : @"right";
         } else {
             if (companionTask) return @{};
-            chosen = PKForegroundElement(ax, geometry, &pane, ^NSString *(int pid) { return [weakSelf bundleForPID:pid session:session]; });
+            NSString *preferred = nil;
+            if (PKIsIPad()) @synchronized (owner) { preferred = owner->_ipadPreferredBundle; }
+            if (preferred.length) {
+                for (id candidate in PKActiveApplications(ax)) {
+                    NSString *candidateBundle = [owner bundleForPID:PKAXPid(candidate) session:session];
+                    if ([candidateBundle isEqualToString:preferred]) {
+                        if (chosen && PKAXPid(chosen) != PKAXPid(candidate)) return @{};
+                        chosen = candidate;
+                    }
+                }
+            } else {
+                chosen = PKForegroundElement(ax, geometry, &pane, ^NSString *(int pid) { return [weakSelf bundleForPID:pid session:session]; });
+            }
         }
         int pid = PKAXPid(chosen);
         NSMutableDictionary *answer = [NSMutableDictionary dictionary];
@@ -2566,6 +2900,11 @@ static const int PKFrontKey = -1;
             if (unboundCompanion) {
                 unboundCompanion.targetBundle = bundle;
                 answer[@"unboundCompanion"] = unboundCompanion;
+            }
+            if (PKIsIPad()) {
+                NSDictionary *window = PKIPadWindowInfo(ax, chosen, geometry);
+                if (!window) return @{};
+                [answer addEntriesFromDictionary:window];
             }
             answer[@"element"] = chosen;
             answer[@"bundleId"] = bundle;
@@ -2631,7 +2970,7 @@ static const int PKFrontKey = -1;
                 CGRect sceneOnDisplay = [sceneSpace convertRect:sceneSpace.bounds toCoordinateSpace:upright];
                 if (!CGRectIsNull(PKPeerPane(upright.bounds, sceneOnDisplay))) windowOnDisplay = sceneOnDisplay;
             }
-            CGRect peer = visible ? PKPeerPane(upright.bounds, windowOnDisplay) : CGRectNull;
+            CGRect peer = visible && !PKIsIPad() ? PKPeerPane(upright.bounds, windowOnDisplay) : CGRectNull;
             BOOL panePlacementKnown = NO;
             if (@available(iOS 27.1, *)) {
                 if (!CGRectIsNull(peer) && PKIsDuo() && upright.bounds.size.width > upright.bounds.size.height) {
@@ -2974,9 +3313,16 @@ static const int PKFrontKey = -1;
     return front.length && [front isEqualToString:own];
 }
 
+static NSDictionary *PKPublicFrontInfo(NSDictionary *info) {
+    if (!PKIsIPad() || !info) return info;
+    NSMutableDictionary *publicInfo = [info mutableCopy];
+    [publicInfo removeObjectsForKeys:@[@"ipadWindow", @"ipadLocalFrame", @"ipadWindowIdentifier", @"ipadWindowSignature"]];
+    return publicInfo;
+}
+
 - (NSDictionary<NSString *, id> *)frontApp {
     NSDictionary *recent = [self takeRecentFront];
-    if (recent) return recent;
+    if (recent) return PKPublicFrontInfo(recent);
     @try {
         NSTimeInterval started = NSProcessInfo.processInfo.systemUptime;
         NSDictionary *info;
@@ -2991,7 +3337,7 @@ static const int PKFrontKey = -1;
         NSMutableDictionary *out = [info mutableCopy];
         out[@"name"] = root ? (PKText([root label]) ?: @"") : @"";
         NSLog(@"PokiInProcess timing: front app %d ms (%@)", (int)lround((NSProcessInfo.processInfo.systemUptime - started) * 1000), out[@"bundleId"]);
-        return out;
+        return PKPublicFrontInfo(out);
     } @catch (NSException *e) { return @{}; }
 }
 
@@ -3134,8 +3480,18 @@ CGPoint PKWorkspaceLauncherPoint(NSDictionary<NSString *, NSArray<NSValue *> *> 
         PKDisplayGeometry geometry = self.sampleTargetDisplay;
         // An application root can be in fixed display coordinates even when its children are
         // upright. On Duo the screen or confirmed pane supplies the bounds; keep child points as read.
-        CGRect viewport = [self noteViewport:PKTargetFrame(root, geometry.bounds) confirmedPane:info[@"pane"] geometry:geometry];
-        BOOL paneRead = !CGRectIsNull(geometry.peer) || self.selectedWorkspace != nil;
+        id ipadWindow = nil;
+        CGRect targetFrame = PKTargetFrame(root, geometry.bounds);
+        if (PKIsIPad()) {
+            ipadWindow = info[@"ipadWindow"] ? PKIPadWindowNode(root, geometry.bounds, info[@"ipadLocalFrame"]) : nil;
+            if (!ipadWindow || ![[ipadWindow identifier] ?: @"" isEqual:info[@"ipadWindowIdentifier"]]) {
+                if (code) *code = @"ipad_window_changed_during_tree";
+                return nil;
+            }
+            targetFrame = [info[@"ipadWindow"] CGRectValue];
+        }
+        CGRect viewport = [self noteViewport:targetFrame confirmedPane:info[@"pane"] geometry:geometry];
+        BOOL paneRead = !CGRectIsNull(geometry.peer) || self.selectedWorkspace != nil || (PKIsIPad() && !CGRectIsNull(viewport));
         BOOL paneLocal = [info[@"paneLocal"] boolValue];
         if ((paneRead && CGRectIsNull(viewport)) || CGRectEqualToRect(viewport, CGRectZero)) {
             if (code) *code = @"target_pane_unconfirmed";
@@ -3144,6 +3500,12 @@ CGPoint PKWorkspaceLauncherPoint(NSDictionary<NSString *, NSArray<NSValue *> *> 
         CGPoint shift = CGRectIsNull(viewport) || paneLocal ? CGPointZero : viewport.origin;
         CGRect clip = paneLocal ? (CGRect){CGPointZero, viewport.size} : viewport;
         CGFloat treeOffset = PKCompanionTreeOffset(root, geometry, viewport);
+        CGPoint ipadOffset = CGPointZero;
+        if (ipadWindow) {
+            CGRect local = [info[@"ipadLocalFrame"] CGRectValue];
+            CGRect display = [info[@"ipadWindow"] CGRectValue];
+            ipadOffset = CGPointMake(display.origin.x-local.origin.x,display.origin.y-local.origin.y);
+        }
         NSTimeInterval snapshotAt = NSProcessInfo.processInfo.systemUptime;
         {
             NSMutableDictionary *front = [info mutableCopy];
@@ -3176,7 +3538,7 @@ CGPoint PKWorkspaceLauncherPoint(NSDictionary<NSString *, NSArray<NSValue *> *> 
             if (disabled) [xml appendString:@" enabled=\"false\""];
             if (CGRectIsNull(f) || CGRectIsInfinite(f)) f = CGRectZero;
             else {
-                if (paneRead) f = CGRectIntersection(CGRectOffset(f, treeOffset, 0), clip);
+                if (paneRead) f = CGRectIntersection(CGRectOffset(f, treeOffset+ipadOffset.x, ipadOffset.y), clip);
                 f = CGRectIsNull(f) ? CGRectZero : CGRectOffset(f, -shift.x, -shift.y);
             }
             [xml appendFormat:@" x=\"%d\" y=\"%d\" width=\"%d\" height=\"%d\"", (int)lround(f.origin.x), (int)lround(f.origin.y), (int)lround(f.size.width), (int)lround(f.size.height)];
@@ -3185,7 +3547,7 @@ CGPoint PKWorkspaceLauncherPoint(NSDictionary<NSString *, NSArray<NSValue *> *> 
             BOOL enabled = PKSnapshotFlag(node, @"enabled", YES);
             if (frames && node != root && !disabled && enabled && (name.length || value.length) &&
                 ![type hasSuffix:@"Window"] && !CGRectIsEmpty(f))
-                [frames addObject:[NSValue valueWithCGRect:frame]];
+                [frames addObject:[NSValue valueWithCGRect:CGRectOffset(frame,ipadOffset.x,ipadOffset.y)]];
             if (!enabled) [xml appendString:@" enabled=\"false\""];
             if (PKSnapshotFlag(node, @"selected", NO)) [xml appendString:@" selected=\"true\""];
             BOOL keyboard = [node respondsToSelector:@selector(hasKeyboardFocus)] ? [node hasKeyboardFocus]
@@ -3200,7 +3562,10 @@ CGPoint PKWorkspaceLauncherPoint(NSDictionary<NSString *, NSArray<NSValue *> *> 
             NSArray *children = [node children];
             if (!children.count) { [xml appendString:@"/>"]; return; }
             [xml appendString:@">"];
-            for (id child in children) weakWalk(child);
+            for (id child in children) {
+                if (ipadWindow && ipadWindow != root && node == root && child != ipadWindow) continue;
+                weakWalk(child);
+            }
             [xml appendFormat:@"</%@>", type];
         };
         walk(root);
@@ -3211,6 +3576,7 @@ CGPoint PKWorkspaceLauncherPoint(NSDictionary<NSString *, NSArray<NSValue *> *> 
               (int)lround((end - started) * 1000), (int)lround((frontAt - started) * 1000), (int)lround((snapshotAt - frontAt) * 1000),
               (int)lround((end - snapshotAt) * 1000), (unsigned long)count, (unsigned long)xml.length);
         [self finishControlRead:read display:geometry viewport:viewport frames:frames];
+        if (ipadWindow) @synchronized (self) { _ipadReadInfo = info; }
         return xml;
     } @catch (NSException *e) {
         if (code) *code = [NSString stringWithFormat:@"%@: %@", e.name, e.reason];
@@ -3280,8 +3646,18 @@ CGPoint PKWorkspaceLauncherPoint(NSDictionary<NSString *, NSArray<NSValue *> *> 
             return nil;
         }
         PKDisplayGeometry geometry = self.sampleTargetDisplay;
-        CGRect viewport = [self noteViewport:PKTargetFrame(root, geometry.bounds) confirmedPane:info[@"pane"] geometry:geometry];
-        BOOL paneRead = !CGRectIsNull(geometry.peer) || self.selectedWorkspace != nil;
+        id ipadWindow = nil;
+        CGRect targetFrame = PKTargetFrame(root, geometry.bounds);
+        if (PKIsIPad()) {
+            ipadWindow = info[@"ipadWindow"] ? PKIPadWindowNode(root, geometry.bounds, info[@"ipadLocalFrame"]) : nil;
+            if (!ipadWindow || ![[ipadWindow identifier] ?: @"" isEqual:info[@"ipadWindowIdentifier"]]) {
+                if (code) *code = @"ipad_window_changed_during_tree";
+                return nil;
+            }
+            targetFrame = [info[@"ipadWindow"] CGRectValue];
+        }
+        CGRect viewport = [self noteViewport:targetFrame confirmedPane:info[@"pane"] geometry:geometry];
+        BOOL paneRead = !CGRectIsNull(geometry.peer) || self.selectedWorkspace != nil || (PKIsIPad() && !CGRectIsNull(viewport));
         BOOL paneLocal = [info[@"paneLocal"] boolValue];
         if ((paneRead && CGRectIsNull(viewport)) || CGRectEqualToRect(viewport, CGRectZero)) {
             if (code) *code = @"target_pane_unconfirmed";
@@ -3290,6 +3666,12 @@ CGPoint PKWorkspaceLauncherPoint(NSDictionary<NSString *, NSArray<NSValue *> *> 
         CGPoint shift = CGRectIsNull(viewport) || paneLocal ? CGPointZero : viewport.origin;
         CGRect clip = paneLocal ? (CGRect){CGPointZero, viewport.size} : viewport;
         CGFloat treeOffset = PKCompanionTreeOffset(root, geometry, viewport);
+        CGPoint ipadOffset = CGPointZero;
+        if (ipadWindow) {
+            CGRect local = [info[@"ipadLocalFrame"] CGRectValue];
+            CGRect display = [info[@"ipadWindow"] CGRectValue];
+            ipadOffset = CGPointMake(display.origin.x-local.origin.x,display.origin.y-local.origin.y);
+        }
         NSTimeInterval snapshotAt = NSProcessInfo.processInfo.systemUptime;
         NSString *rootLabel = PKText([root label]);
         NSMutableDictionary *front = [info mutableCopy];
@@ -3323,7 +3705,7 @@ CGPoint PKWorkspaceLauncherPoint(NSDictionary<NSString *, NSArray<NSValue *> *> 
             CGRect f = frame;
             if (CGRectIsNull(f) || CGRectIsInfinite(f)) f = CGRectZero;
             else {
-                if (paneRead) f = CGRectIntersection(CGRectOffset(f, treeOffset, 0), clip);
+                if (paneRead) f = CGRectIntersection(CGRectOffset(f, treeOffset+ipadOffset.x, ipadOffset.y), clip);
                 f = CGRectIsNull(f) ? CGRectZero : CGRectOffset(f, -shift.x, -shift.y);
             }
             f = CGRectMake(lround(f.origin.x), lround(f.origin.y), lround(f.size.width), lround(f.size.height));
@@ -3359,10 +3741,13 @@ CGPoint PKWorkspaceLauncherPoint(NSDictionary<NSString *, NSArray<NSValue *> *> 
                 emitted.selected = selected;
                 [out addObject:emitted];
                 if (frames && enabled && (name.length || value.length) && ![type isEqualToString:@"Window"])
-                    [frames addObject:[NSValue valueWithCGRect:frame]];
+                    [frames addObject:[NSValue valueWithCGRect:CGRectOffset(frame,ipadOffset.x,ipadOffset.y)]];
             }
             NSArray *children = [node children];
-            for (id child in children) weakWalk(child, depth + 1);
+            for (id child in children) {
+                if (ipadWindow && ipadWindow != root && node == root && child != ipadWindow) continue;
+                weakWalk(child, depth + 1);
+            }
             if (emitted) emitted.end = counter;
         };
         walk(root, 0);
@@ -3372,6 +3757,7 @@ CGPoint PKWorkspaceLauncherPoint(NSDictionary<NSString *, NSArray<NSValue *> *> 
               (int)lround((end - started) * 1000), (int)lround((frontAt - started) * 1000), (int)lround((snapshotAt - frontAt) * 1000),
               (int)lround((end - snapshotAt) * 1000), (long)out.count);
         [self finishControlRead:read display:geometry viewport:viewport frames:frames];
+        if (ipadWindow) @synchronized (self) { _ipadReadInfo = info; }
         return out;
     } @catch (NSException *e) {
         if (code) *code = [NSString stringWithFormat:@"%@: %@", e.name, e.reason];
@@ -3395,8 +3781,14 @@ CGPoint PKWorkspaceLauncherPoint(NSDictionary<NSString *, NSArray<NSValue *> *> 
         CGPoint upright = CGPointMake(point.x + shift.x, point.y + shift.y);
         CGPoint target = CGPointApplyAffineTransform(upright, geometry.toFixed);
         double budget = MAX(0.15, MIN(timeout, 0.8));
+        NSDictionary *ipadInfo = nil;
         id hit = nil;
-        for (NSString *name in @[@"accessibilityElementForElementAtPoint:error:", @"elementAtPoint:error:"]) {
+        if (PKIsIPad()) {
+            @synchronized (self) { ipadInfo = _ipadReadInfo; }
+            if (!ipadInfo) return nil;
+            hit = PKIPadHitElement(ax, geometry, upright);
+            if (PKAXPid(hit) != [ipadInfo[@"pid"] intValue]) return nil;
+        } else for (NSString *name in @[@"accessibilityElementForElementAtPoint:error:", @"elementAtPoint:error:"]) {
             SEL selector = NSSelectorFromString(name);
             if (![ax respondsToSelector:selector]) continue;
             hit = PKBounded(0, budget, NULL, ^id {
@@ -3421,6 +3813,10 @@ CGPoint PKWorkspaceLauncherPoint(NSDictionary<NSString *, NSArray<NSValue *> *> 
         CGRect f = [snap frame];
         if (CGRectIsNull(f) || CGRectIsInfinite(f)) {
             f = CGRectZero;
+        } else if (ipadInfo) {
+            CGRect local = [ipadInfo[@"ipadLocalFrame"] CGRectValue];
+            CGRect display = [ipadInfo[@"ipadWindow"] CGRectValue];
+            f = CGRectOffset(f, display.origin.x-local.origin.x-shift.x, display.origin.y-local.origin.y-shift.y);
         } else if (!CGRectIsNull(viewport)) {
             f = CGRectOffset(f, -viewport.origin.x, -viewport.origin.y);
         }
@@ -3444,6 +3840,10 @@ CGPoint PKWorkspaceLauncherPoint(NSDictionary<NSString *, NSArray<NSValue *> *> 
 
 - (nullable NSString *)press:(NSString *)name {
     if (self.hasDuoCompanionTask) return @"not sent: a hardware button would leave the task's pane";
+    if (PKIsIPad() && ([name isEqualToString:@"home"] || [name isEqualToString:@"lock"])) @synchronized (self) {
+        _ipadPreferredBundle = nil;
+        _ipadReadInfo = nil;
+    }
     [self forgetFront];
     @try {
         PKOutcome *refused;
@@ -3566,6 +3966,10 @@ static NSString *PKDaemonReply(NSTimeInterval seconds, void (^send)(void (^)(NSE
         id proxy = [session daemonProxy];
         BOOL launch = [action isEqualToString:@"launch"], activate = [action isEqualToString:@"activate"];
         if (!launch && !activate && ![action isEqualToString:@"terminate"]) return @"unknown_action";
+        if (PKIsIPad()) @synchronized (self) {
+            _ipadPreferredBundle = (launch || activate) ? [bundle copy] : nil;
+            _ipadReadInfo = nil;
+        }
         if (!launch && !activate) {
             return PKDaemonReply(15, ^(void (^reply)(NSError *)) { [proxy _XCT_terminateApplicationWithBundleID:bundle completion:reply]; });
         }
@@ -3573,6 +3977,7 @@ static NSString *PKDaemonReply(NSTimeInterval seconds, void (^send)(void (^)(NSE
             NSDate *by = [NSDate dateWithTimeIntervalSinceNow:seconds];
             NSTimeInterval pollWait = 0.05;
             do {
+                if (PKIsIPad()) [self sampleTargetDisplay];
                 if ([[self frontBundleID] isEqualToString:bundle]) return YES;
                 [NSThread sleepForTimeInterval:pollWait];
                 pollWait = MIN(0.25, pollWait * 1.6);

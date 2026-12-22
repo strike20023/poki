@@ -92,6 +92,8 @@ FOUNDATION_EXPORT CGPoint PKWorkspaceLauncherPoint(NSDictionary<NSString *, NSAr
 /// Bind the companion before the model starts. Call on the runner queue after automation is ready.
 - (BOOL)bindDuoCompanionTarget;
 - (void)endDuoCompanionTask;
+/// Discard a selected iPad window and stale coordinate evidence at task boundaries.
+- (void)resetIPadWindowTarget;
 @property (nonatomic, readonly) BOOL hasDuoCompanionTask;
 /// Loads the Developer libraries, opens the daemon session and enables Automation Mode, or reuses an
 /// enable of the same session and generation. Keys: ok, code, detail, generation, reused, seconds.

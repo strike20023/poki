@@ -2874,6 +2874,7 @@ final class AppModel {
         if chatTaskActive { lastAgentActivity = Date() }
         if automationPath == .inProcess {
             let native = PKInProcess.shared()
+            native.resetIPadWindowTarget()
             if duoCompanionTask != nil { native.endDuoCompanionTask() }
             duoCompanionTask = splitViewSession == nil && native.beginDuoCompanionTask() ? UUID() : nil
         }

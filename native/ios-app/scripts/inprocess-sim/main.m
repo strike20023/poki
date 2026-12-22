@@ -135,6 +135,58 @@ static NSDictionary *Apps(NSString *fixture) {
     return @{@"steps": steps};
 }
 
+/// Actual OS windows must be arranged in Windowed Apps before this run. Unlike
+/// ipad-window-shot, this talks to the real simulator's testmanagerd and AX.
+static NSDictionary *IPadWindows(void) {
+    NSMutableArray *rows = [NSMutableArray array];
+    NSString *selected = [NSUserDefaults.standardUserDefaults stringForKey:@"marker"];
+    for (NSString *marker in (selected.length ? @[selected] : @[@"ALPHA", @"BRAVO", @"CHARLIE", @"DELTA"])) {
+        NSString *bundle = [@"local.poki.window." stringByAppendingString:marker.lowercaseString];
+        NSString *launch = [PKInProcess.shared app:bundle action:@"activate"];
+        [NSThread sleepForTimeInterval:0.5];
+        NSString *treeCode = nil, *shotCode = nil;
+        NSArray<PKElementNode *> *tree = [PKInProcess.shared sourceSnapshot:NULL focused:NULL maxDepth:0 maxChildren:0 code:&treeCode];
+        NSDictionary *front = [PKInProcess.shared frontApp];
+        NSData *shot = [PKInProcess.shared screenshot:&shotCode];
+        PKDisplayGeometry geometry = PKInProcess.shared.displayGeometry;
+        CGRect viewport = PKInProcess.shared.viewport;
+        UIImage *image = [UIImage imageWithData:shot];
+        if (shot.length) {
+            NSURL *docs = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
+            [shot writeToURL:[docs URLByAppendingPathComponent:[marker stringByAppendingString:@".jpg"]] atomically:YES];
+        }
+        NSMutableArray *labels = [NSMutableArray array];
+        PKElementNode *button = nil;
+        for (PKElementNode *element in tree) {
+            if (element.label.length) [labels addObject:element.label];
+            if ([element.label isEqualToString:[@"Tap " stringByAppendingString:marker]]) button = element;
+        }
+        BOOL tapped = NO, verified = NO, hitVerified = NO;
+        NSString *tapCode = @"";
+        NSDictionary *hit = nil;
+        if (shot.length && button && !CGRectIsNull(viewport) && [front[@"bundleId"] isEqualToString:bundle]) {
+            CGPoint localPoint = CGPointMake(CGRectGetMidX(button.frame), CGRectGetMidY(button.frame));
+            hit = [PKInProcess.shared hitCheckAtPoint:localPoint timeout:1];
+            hitVerified = [hit[@"bundleId"] isEqualToString:bundle] && [hit[@"label"] isEqualToString:[@"Tap " stringByAppendingString:marker]];
+            CGPoint point = CGPointMake(localPoint.x+viewport.origin.x,localPoint.y+viewport.origin.y);
+            PKOutcome *result = [PKInProcess.shared touch:@[@[[PKTouchPoint at:point offset:0], [PKTouchPoint at:point offset:0.05]]] timeout:5 geometry:geometry];
+            tapped = result.delivery == PKDeliverySent;
+            tapCode = result.code ?: @"";
+            [NSThread sleepForTimeInterval:0.35];
+            NSArray<PKElementNode *> *after = [PKInProcess.shared sourceSnapshot:NULL focused:NULL maxDepth:0 maxChildren:0 code:NULL];
+            for (PKElementNode *element in after)
+                if ([element.label isEqualToString:[@"Tapped " stringByAppendingString:marker]]) verified = YES;
+        }
+        [rows addObject:@{@"target": marker, @"front": front, @"activation": launch ?: @"", @"treeCode":treeCode ?: @"",
+            @"shotCode":shotCode ?: @"", @"viewport":NSStringFromCGRect(viewport), @"display":NSStringFromCGRect(geometry.bounds),
+            @"width":@(image.size.width*image.scale), @"height":@(image.size.height*image.scale), @"labels":labels,
+            @"touchSent":@(tapped), @"touchVerified":@(verified), @"touchCode":tapCode,
+            @"hitVerified":@(hitVerified), @"hit":hit ?: @{}}];
+        Write(@"windows-progress.json", rows);
+    }
+    return @{@"windows":rows};
+}
+
 @interface SceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property (nonatomic) UIWindow *window;
 @end
@@ -164,7 +216,7 @@ static NSDictionary *Apps(NSString *fixture) {
     dispatch_async(dispatch_queue_create("check", DISPATCH_QUEUE_SERIAL), ^{
         NSDictionary *prepare = [PKInProcess.shared prepare];
         if (delay > 0) [NSThread sleepForTimeInterval:delay];
-        NSMutableDictionary *out = [([mode isEqualToString:@"apps"] ? Apps([args stringForKey:@"fixture"] ?: @"local.pokimcp.fixture") : Run(mode, tag, text)) mutableCopy];
+        NSMutableDictionary *out = [([mode isEqualToString:@"apps"] ? Apps([args stringForKey:@"fixture"] ?: @"local.pokimcp.fixture") : [mode isEqualToString:@"ipad-windows"] ? IPadWindows() : Run(mode, tag, text)) mutableCopy];
         out[@"prepare"] = prepare;
         Write([tag stringByAppendingString:@".json"], out);
     });
